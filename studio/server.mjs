@@ -30,6 +30,17 @@ function parseDataDirArg() {
 
 const DATA_DIR = parseDataDirArg();
 const LEDGER_PATH = path.join(DATA_DIR, "credit-ledger.json");
+const STUDIO_CACHE_PATH = path.join(DATA_DIR, "studio-cache.json");
+
+const DASHBOARD_CACHE_TTL_MS = 45_000;
+const CREDIT_CACHE_TTL_MS = 45_000;
+
+let cachedCliVersion = null;
+let cachedPluginMeta = null;
+let cachedDashboard = null;
+let cachedDashboardAt = 0;
+let inFlightDashboardRefresh = null;
+const creditCache = new Map();
 
 async function readLedger() {
   try {
@@ -118,13 +129,22 @@ function getProfileRoot() {
   return path.join(os.homedir(), ".local", "share", "ffroliva", "gflow-cli");
 }
 
-async function fetchProfileCredits(profileName) {
+async function fetchProfileCredits(profileName, { force = false } = {}) {
+  const cacheKey = String(profileName || "__default__");
+  if (!force) {
+    const cached = creditCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < CREDIT_CACHE_TTL_MS) {
+      return cached.data;
+    }
+  }
+
   const args = ["credits", "user", "--json"];
   if (profileName) args.push("--profile", profileName);
   const res = await runGflow(args, 15000);
   const parsed = parseJsonSafe(res.stdout);
+  let result;
   if (res.ok && parsed && typeof parsed === "object") {
-    return {
+    result = {
       ok: parsed.status === "ok" || typeof parsed.credits === "number",
       profile: String(parsed.profile || profileName || ""),
       email: String(parsed.email || ""),
@@ -134,19 +154,28 @@ async function fetchProfileCredits(profileName) {
         typeof parsed.subscription_credits === "number" ? parsed.subscription_credits : null,
       error: parsed.status && parsed.status !== "ok" ? String(parsed.error || parsed.status) : null,
     };
+  } else {
+    result = {
+      ok: false,
+      profile: String(profileName || ""),
+      email: "",
+      authenticated: false,
+      credits: null,
+      subscriptionCredits: null,
+      error: (res.stderr || res.stdout || "Unable to read credits").trim(),
+    };
   }
-  return {
-    ok: false,
-    profile: String(profileName || ""),
-    email: "",
-    authenticated: false,
-    credits: null,
-    subscriptionCredits: null,
-    error: (res.stderr || res.stdout || "Unable to read credits").trim(),
-  };
+
+  if (result.ok) {
+    creditCache.set(cacheKey, { data: result, cachedAt: Date.now() });
+    if (result.profile && result.profile !== cacheKey) {
+      creditCache.set(result.profile, { data: result, cachedAt: Date.now() });
+    }
+  }
+  return result;
 }
 
-async function listProfiles(includeCredits = true) {
+async function listProfiles(includeCredits = true, { forceCredits = false } = {}) {
   let profiles = [];
   const jsonRes = await runGflow(["auth", "list", "--json"], 10000);
   if (jsonRes.ok) {
@@ -210,7 +239,9 @@ async function listProfiles(includeCredits = true) {
 
   if (includeCredits && profiles.length > 0) {
     const creditResults = await Promise.all(
-      profiles.map((p) => (p.sessionPresent ? fetchProfileCredits(p.name) : Promise.resolve(null)))
+      profiles.map((p) =>
+        p.sessionPresent ? fetchProfileCredits(p.name, { force: forceCredits }) : Promise.resolve(null)
+      )
     );
     profiles = profiles.map((p, i) => {
       const cr = creditResults[i];
@@ -227,19 +258,53 @@ async function listProfiles(includeCredits = true) {
   return profiles;
 }
 
-async function getDashboardData(limit = 25) {
-  const [pluginMeta, verRes, profiles, statsRes, videosRes, imagesRes, ledger] = await Promise.all([
-    readPluginMeta(),
-    runGflow(["--version"], 8000),
-    listProfiles(true),
+async function getCliVersion() {
+  if (cachedCliVersion) return cachedCliVersion;
+  const verRes = await runGflow(["--version"], 8000);
+  const versionMatch = (verRes.stdout || "").match(/(\d+\.\d+\.\d+[^\s]*)/);
+  const version = versionMatch ? versionMatch[1] : (verRes.stdout || "unknown").trim();
+  if (version && version !== "unknown") cachedCliVersion = version;
+  return version;
+}
+
+async function getCachedPluginMeta() {
+  if (cachedPluginMeta) return cachedPluginMeta;
+  cachedPluginMeta = await readPluginMeta();
+  return cachedPluginMeta;
+}
+
+async function readDashboardDiskCache() {
+  try {
+    const raw = await fs.readFile(STUDIO_CACHE_PATH, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && Array.isArray(parsed.profiles)) {
+      return parsed;
+    }
+  } catch {
+    // ignore missing or corrupt cache
+  }
+  return null;
+}
+
+async function writeDashboardDiskCache(data) {
+  try {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    await fs.writeFile(STUDIO_CACHE_PATH, JSON.stringify(data), "utf8");
+  } catch {
+    // best-effort disk cache
+  }
+}
+
+async function getDashboardData(limit = 25, { forceCredits = false } = {}) {
+  const [pluginMeta, version, profiles, statsRes, videosRes, imagesRes, ledger] = await Promise.all([
+    getCachedPluginMeta(),
+    getCliVersion(),
+    listProfiles(true, { forceCredits }),
     runGflow(["data", "stats", "--json"], 10000),
     runGflow(["data", "list", "videos", "--limit", String(limit), "--json"], 12000),
     runGflow(["data", "list", "images", "--limit", String(limit), "--json"], 12000),
     readLedger(),
   ]);
-
-  const versionMatch = (verRes.stdout || "").match(/(\d+\.\d+\.\d+[^\s]*)/);
-  const version = versionMatch ? versionMatch[1] : (verRes.stdout || "unknown").trim();
 
   const statsJson = statsRes.ok ? parseJsonSafe(statsRes.stdout) : null;
   const videos = parseNdjson(videosRes.stdout);
@@ -290,7 +355,7 @@ async function getDashboardData(limit = 25) {
     hydrateMedia(images, "image"),
   ]);
 
-  return {
+  const payload = {
     pluginVersion: pluginMeta.version,
     version,
     defaultProfile,
@@ -303,6 +368,57 @@ async function getDashboardData(limit = 25) {
     videos: hydratedVideos,
     images: hydratedImages,
     updatedAt: new Date().toISOString(),
+  };
+
+  cachedDashboard = payload;
+  cachedDashboardAt = Date.now();
+  void writeDashboardDiskCache(payload);
+  return payload;
+}
+
+function refreshDashboardInBackground(limit = 40, { forceCredits = false } = {}) {
+  if (inFlightDashboardRefresh) return inFlightDashboardRefresh;
+  inFlightDashboardRefresh = getDashboardData(limit, { forceCredits })
+    .catch(() => null)
+    .finally(() => {
+      inFlightDashboardRefresh = null;
+    });
+  return inFlightDashboardRefresh;
+}
+
+async function getFastDashboardData() {
+  if (cachedDashboard) {
+    const stale = Date.now() - cachedDashboardAt > DASHBOARD_CACHE_TTL_MS;
+    return { ...cachedDashboard, stale };
+  }
+
+  const diskCache = await readDashboardDiskCache();
+  if (diskCache) {
+    cachedDashboard = diskCache;
+    const diskTs = Date.parse(diskCache.updatedAt || "");
+    cachedDashboardAt = Number.isFinite(diskTs) ? diskTs : 0;
+    return { ...diskCache, stale: true };
+  }
+
+  const [pluginMeta, ledger] = await Promise.all([getCachedPluginMeta(), readLedger()]);
+  const totalSpentTracked = ledger.history.reduce(
+    (sum, h) => (typeof h.creditsUsed === "number" ? sum + h.creditsUsed : sum),
+    0
+  );
+  return {
+    pluginVersion: pluginMeta.version,
+    version: cachedCliVersion || "loading...",
+    defaultProfile: "",
+    defaultCredits: null,
+    totalPoolCredits: 0,
+    totalSpentTracked,
+    profiles: [],
+    creditHistory: ledger.history.slice(0, 50),
+    stats: null,
+    videos: [],
+    images: [],
+    updatedAt: "",
+    stale: true,
   };
 }
 
@@ -402,11 +518,14 @@ server.registerTool(
     },
   },
   async ({ tab, limit } = {}) => {
-    const data = await getDashboardData(limit || 40);
+    const data = await getFastDashboardData();
+    if (data.stale) {
+      void refreshDashboardInBackground(limit || 40);
+    }
     const creditStr =
       typeof data.defaultCredits === "number"
         ? `${data.defaultCredits.toLocaleString("en-US")} credits`
-        : "unknown credits";
+        : "syncing credits";
     const summary = [
       `GFlow Studio ready (gflow v${data.version}).`,
       `Active profile: ${data.defaultProfile || "none"} (${creditStr}).`,
@@ -576,10 +695,10 @@ server.registerTool(
     },
   },
   async ({ limit } = {}) => {
-    const data = await getDashboardData(limit || 25);
+    const data = await getDashboardData(limit || 40, { forceCredits: true });
     return {
       content: [{ type: "text", text: `Refreshed at ${data.updatedAt}` }],
-      structuredContent: data,
+      structuredContent: { ...data, stale: false },
     };
   }
 );
@@ -925,3 +1044,6 @@ server.registerTool(
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
+setTimeout(() => {
+  void refreshDashboardInBackground(40);
+}, 50).unref();

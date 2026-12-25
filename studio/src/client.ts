@@ -60,6 +60,7 @@ interface DashboardState {
   videos: MediaItem[];
   images: MediaItem[];
   updatedAt: string;
+  stale?: boolean;
 }
 
 interface UpdateInfo {
@@ -111,6 +112,7 @@ let updateInfo: UpdateInfo | null = null;
 let updateDismissed = false;
 let checkingUpdate = false;
 let applyingUpdate = false;
+let backgroundSyncStarted = false;
 
 // Quick Generate form state
 let formMode: "video_t2v" | "video_i2v" | "image_t2i" = "video_i2v";
@@ -311,8 +313,9 @@ async function applyPluginUpdate() {
   }
 }
 
-async function refreshDashboard() {
-  busyAction = "Refreshing...";
+async function refreshDashboard(options: { silent?: boolean } = {}) {
+  const { silent = false } = options;
+  busyAction = silent ? "Syncing live..." : "Refreshing...";
   render();
   try {
     const res = await app.callServerTool({
@@ -322,10 +325,10 @@ async function refreshDashboard() {
     if (res?.structuredContent) {
       state = res.structuredContent as unknown as DashboardState;
       if (!formProfile && state.defaultProfile) formProfile = state.defaultProfile;
-      setToast("Synced live profiles & credits", "ok");
+      if (!silent) setToast("Synced live profiles & credits", "ok");
     }
   } catch (e: any) {
-    setToast(`Refresh failed: ${e?.message || e}`, "err");
+    if (!silent) setToast(`Refresh failed: ${e?.message || e}`, "err");
   } finally {
     busyAction = "";
     render();
@@ -1061,7 +1064,7 @@ function render() {
   `;
 
   // Bind top events
-  document.getElementById("btn-refresh")?.addEventListener("click", refreshDashboard);
+  document.getElementById("btn-refresh")?.addEventListener("click", () => void refreshDashboard());
   document.getElementById("btn-check-update")?.addEventListener("click", () => checkPluginUpdate(true));
   document.getElementById("btn-apply-update")?.addEventListener("click", applyPluginUpdate);
   document.getElementById("btn-dismiss-update")?.addEventListener("click", () => {
@@ -1216,6 +1219,10 @@ app.ontoolresult = (result: any) => {
     if (sc.initialTab) activeTab = sc.initialTab;
     if (!formProfile && state.defaultProfile) formProfile = state.defaultProfile;
     render();
+    if (state.stale && !backgroundSyncStarted) {
+      backgroundSyncStarted = true;
+      void refreshDashboard({ silent: true });
+    }
   }
 };
 app.onhostcontextchanged = (ctx) => {
@@ -1230,6 +1237,10 @@ async function boot() {
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   if (!state) await refreshDashboard();
+  else if (state.stale && !backgroundSyncStarted) {
+    backgroundSyncStarted = true;
+    void refreshDashboard({ silent: true });
+  }
   void checkPluginUpdate(false);
 }
 
