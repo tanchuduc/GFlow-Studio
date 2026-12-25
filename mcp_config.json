@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "cli": {
+      "command": "gflow",
+      "args": ["mcp", "run"]
+    },
+    "studio": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/studio/server.mjs", "--data_dir=${PLUGIN_DATA}"]
+    }
+  }
+}

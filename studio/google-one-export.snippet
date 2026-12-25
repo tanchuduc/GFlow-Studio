@@ -1,0 +1,88 @@
+// GFlow Studio - Google One activity exporter.
+// 1) Open https://one.google.com/u/<N>/ai/activity (the account you want), scroll so the table footer is visible.
+// 2) Open DevTools > Console, paste this whole file, press Enter.
+// 3) It pages through the whole log and downloads gflow-activity.csv (also copies it to the clipboard).
+// 4) In GFlow Studio > Usage, paste/choose the CSV and import it under an account label.
+// Read-only: it only reads the table and clicks the page-forward button.
+(async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const TIME = /(\d{1,2}):(\d{2}):(\d{2})\s+(\d{1,2})\s+thg\s+(\d{1,2}),\s*(\d{4})/i;
+  const rangeEl = () =>
+    [...document.querySelectorAll("*")].find(
+      (e) => e.children.length === 0 && /\d+\s*[–-]\s*\d+\D+\d+\s*$/.test((e.textContent || "").trim())
+    );
+  const readRange = () => {
+    const el = rangeEl();
+    const m = el && el.textContent.trim().match(/(\d+)\s*[–-]\s*(\d+)\D+(\d+)\s*$/);
+    return m ? { el, from: +m[1], to: +m[2], total: +m[3], text: el.textContent.trim() } : null;
+  };
+  const toIso = (txt) => {
+    const m = txt.match(TIME);
+    if (m) return new Date(+m[6], +m[5] - 1, +m[4], +m[1], +m[2], +m[3]).toISOString();
+    const d = new Date(txt);
+    return isNaN(d) ? null : d.toISOString();
+  };
+  const scrape = () => {
+    const out = [];
+    for (const row of document.querySelectorAll("tr, [role=row]")) {
+      const cells = [...row.querySelectorAll("td, [role=cell], [role=gridcell]")].map((c) => c.textContent.trim());
+      if (cells.length < 3) continue;
+      const iso = toIso(cells[0]);
+      const n = parseInt(cells[cells.length - 1].replace(/[^\d-]/g, ""), 10);
+      if (!iso || isNaN(n)) continue;
+      out.push({ iso, type: cells[1], n });
+    }
+    return out;
+  };
+  const pager = () => {
+    const r = readRange();
+    if (!r) return null;
+    let box = r.el;
+    for (let i = 0; i < 4 && box; i++, box = box.parentElement) {
+      const btns = [...box.querySelectorAll("button, [role=button]")];
+      if (btns.length >= 4) return btns.slice(-4); // first, prev, next, last
+    }
+    return null;
+  };
+  const waitChange = async (prev) => {
+    for (let i = 0; i < 60; i++) {
+      await sleep(250);
+      const r = readRange();
+      if (r && r.text !== prev) return true;
+    }
+    return false;
+  };
+
+  let r = readRange();
+  if (!r) return console.error("Pagination footer not found. Scroll to the table footer and run again.");
+  let p = pager();
+  if (!p) return console.error("Pagination buttons not found.");
+  if (r.from > 1) {
+    p[0].click();
+    await waitChange(r.text);
+  }
+  const seen = new Set();
+  const all = [];
+  for (let guard = 0; guard < 2000; guard++) {
+    r = readRange();
+    if (!seen.has(r.text)) {
+      seen.add(r.text);
+      all.push(...scrape());
+      console.log(`${r.text} (${all.length} rows)`);
+    }
+    if (r.to >= r.total) break;
+    p = pager();
+    p[2].click();
+    if (!(await waitChange(r.text))) {
+      console.warn("Page did not change; stopping.");
+      break;
+    }
+  }
+  const csv = "iso_timestamp,type,amount\n" + all.map((x) => `${x.iso},"${x.type.replace(/"/g, "")}",${x.n}`).join("\n");
+  try { await navigator.clipboard.writeText(csv); } catch {}
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  a.download = "gflow-activity.csv";
+  a.click();
+  console.log(`Done: ${all.length} rows of ${r.total}.`);
+})();

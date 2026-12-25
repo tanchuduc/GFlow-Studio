@@ -1,0 +1,6 @@
+studio/node_modules/
+studio/data/
+release/
+*.log
+.DS_Store
+Thumbs.db
