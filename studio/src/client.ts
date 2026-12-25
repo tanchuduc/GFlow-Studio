@@ -4,7 +4,19 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
+import { Lang, setLang, t } from "./i18n";
+import { bindAccountsTab, renderAccountsTab, setAccountsCtx } from "./accounts-tab";
+import { bindAnalyticsOverview, renderAnalyticsOverview, setAnalyticsCtx } from "./analytics";
 import { bindFilmTab, renderFilmTab, setFilmCtx } from "./film";
+import { bindPricingTab, renderPricingTab, setPricingCtx } from "./pricing-tab";
+import { bindRequestsTab, renderRequestsTab, setRequestsCtx } from "./requests-tab";
+import {
+  bindSettingsTab,
+  renderSettingsTab,
+  setSettingsCtx,
+  SettingsTrackerStatus,
+  StudioSettings,
+} from "./settings-tab";
 import { bindUsageTab, loadUsage, renderUsageTab, setUsageCtx, usageLoaded } from "./usage";
 
 interface ProfileItem {
@@ -47,7 +59,16 @@ interface MediaItem {
 }
 
 interface DashboardState {
-  initialTab?: "overview" | "generations" | "accounts" | "generate" | "film" | "usage";
+  initialTab?:
+    | "overview"
+    | "requests"
+    | "accounts"
+    | "generations"
+    | "generate"
+    | "film"
+    | "usage"
+    | "pricing"
+    | "settings";
   pluginVersion?: string;
   version: string;
   defaultProfile: string;
@@ -56,6 +77,7 @@ interface DashboardState {
   totalSpentTracked?: number;
   profiles: ProfileItem[];
   creditHistory?: CreditHistoryEntry[];
+  settings?: StudioSettings;
   stats: any;
   videos: MediaItem[];
   images: MediaItem[];
@@ -64,7 +86,7 @@ interface DashboardState {
 }
 
 interface UpdateInfo {
-  status: "available" | "current" | "no-release" | "unconfigured" | "error" | "updated";
+  status: "available" | "current" | "no-release" | "unconfigured" | "error" | "updated" | "checking";
   currentVersion?: string;
   latestVersion?: string;
   releaseUrl?: string;
@@ -73,13 +95,86 @@ interface UpdateInfo {
   message?: string;
 }
 
-const app = new App({ name: "GFlow Studio", version: "1.3.0" }, {});
+const DEFAULT_SETTINGS: StudioSettings = {
+  language: "vi",
+  defaultTab: "overview",
+  compactLayout: false,
+  autoCheckUpdate: true,
+  updateChannel: "stable",
+  updateCheckIntervalHours: 12,
+  lowCreditThreshold: 500,
+  trackerMinutes: 10,
+};
+
+const app = new App({ name: "GFlow Studio", version: "1.4.0" }, {});
+
+let sharedUsageData: any = null;
+let sharedTrackerStatus: SettingsTrackerStatus | null = null;
+let loadingSharedUsage = false;
+
+async function ensureUsageData() {
+  if (sharedUsageData || loadingSharedUsage) return;
+  loadingSharedUsage = true;
+  try {
+    const res = await app.callServerTool({ name: "app_usage_get", arguments: {} });
+    if (res?.structuredContent) {
+      sharedUsageData = res.structuredContent;
+      if ((res.structuredContent as any).trackerStatus) {
+        sharedTrackerStatus = (res.structuredContent as any).trackerStatus;
+      }
+      render();
+    }
+  } catch {
+    // ignore background usage fetch errors
+  } finally {
+    loadingSharedUsage = false;
+  }
+}
+
+function getActiveSettings(): StudioSettings {
+  return { ...DEFAULT_SETTINGS, ...(state?.settings || {}) };
+}
+
+async function saveSettingsPatch(patch: Partial<StudioSettings>) {
+  const prev = getActiveSettings();
+  const next = { ...prev, ...patch };
+  if (state) state.settings = next;
+  if (patch.language) setLang(patch.language);
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "app_save_settings",
+      arguments: { settings: patch },
+    });
+    const sc = res?.structuredContent as any;
+    if (sc?.settings && state) {
+      state.settings = sc.settings;
+      setLang(sc.settings.language);
+    }
+    if (patch.updateChannel) {
+      void checkPluginUpdate(true);
+    }
+    setToast(t("settings.saved"), "ok");
+  } catch (e: any) {
+    if (state) state.settings = prev;
+    if (patch.language) setLang(prev.language);
+    setToast(e?.message || "Failed to save settings", "err");
+  } finally {
+    render();
+  }
+}
 
 setUsageCtx({
   esc,
   render: () => render(),
   call: async (name, args) => {
     const res = await app.callServerTool({ name, arguments: args });
+    if (res?.structuredContent && (name === "app_usage_get" || name === "app_tracker_status")) {
+      sharedUsageData = res.structuredContent;
+      if ((res.structuredContent as any).trackerStatus) {
+        sharedTrackerStatus = (res.structuredContent as any).trackerStatus;
+      }
+    }
     return res?.structuredContent;
   },
   toast: (m, k) => setToast(m, k),
@@ -88,13 +183,95 @@ setUsageCtx({
 setFilmCtx({
   esc,
   render: () => render(),
-  send: (t) => sendMessageToChat(t),
+  send: (tMsg) => sendMessageToChat(tMsg),
   toast: (m, k) => setToast(m, k),
   profile: () => formProfile || state?.defaultProfile || "default",
 });
 
+setAccountsCtx({
+  esc,
+  render: () => render(),
+  busyAction: () => busyAction,
+  authProbeResults: () => authProbeResults,
+  onOpenAdd: () => {
+    showAddModal = true;
+    render();
+  },
+  onSwitch: (p) => void switchProfile(p),
+  onVerify: (p) => void verifyProfile(p),
+  onRemove: (p) => void removeProfile(p),
+  onViewUsage: () => {
+    activeTab = "usage";
+    render();
+  },
+});
+
+setAnalyticsCtx({
+  esc,
+  render: () => render(),
+  call: async (name, args) => {
+    const res = await app.callServerTool({ name, arguments: args });
+    return res?.structuredContent;
+  },
+  onTabChange: (tab) => {
+    activeTab = tab as any;
+    render();
+  },
+});
+
+setRequestsCtx({
+  esc,
+  render: () => render(),
+  call: async (name, args) => {
+    const res = await app.callServerTool({ name, arguments: args });
+    return res?.structuredContent;
+  },
+  onTabChange: (tab) => {
+    activeTab = tab as any;
+    render();
+  },
+});
+
+setPricingCtx({
+  esc,
+  render: () => render(),
+});
+
+setSettingsCtx({
+  esc,
+  render: () => render(),
+  toast: (m, k) => setToast(m, k),
+  onSaveSettings: (patch) => saveSettingsPatch(patch),
+  onCheckUpdate: () => checkPluginUpdate(true),
+  onApplyUpdate: () => applyPluginUpdate(),
+  onToggleScheduledTask: async (enable) => {
+    const res = await app.callServerTool({
+      name: "app_tracker_status",
+      arguments: { action: enable ? "install" : "uninstall", minutes: getActiveSettings().trackerMinutes || 15 },
+    });
+    const sc = res?.structuredContent as any;
+    if (sc?.trackerStatus) sharedTrackerStatus = sc.trackerStatus;
+    if (sc?.message) setToast(sc.message, sc.ok ? "ok" : "err");
+    render();
+  },
+  onLanguageChange: (lang: Lang) => {
+    setLang(lang);
+    render();
+  },
+});
+
 let state: DashboardState | null = null;
-let activeTab: "overview" | "generations" | "accounts" | "generate" | "film" | "usage" = "accounts";
+let activeTab:
+  | "overview"
+  | "requests"
+  | "accounts"
+  | "generations"
+  | "generate"
+  | "film"
+  | "usage"
+  | "pricing"
+  | "settings" = "overview";
+let initialTabApplied = false;
 let accountSearch = "";
 let accountFilter: "all" | "active" | "has_credits" = "all";
 let genSearch = "";
@@ -255,7 +432,7 @@ async function checkPluginUpdate(force = false) {
   try {
     const res = await app.callServerTool({
       name: "app_check_update",
-      arguments: { force },
+      arguments: { force, channel: getActiveSettings().updateChannel },
     });
     const sc = res?.structuredContent as UpdateInfo | undefined;
     if (sc) {
@@ -324,6 +501,7 @@ async function refreshDashboard(options: { silent?: boolean } = {}) {
     });
     if (res?.structuredContent) {
       state = res.structuredContent as unknown as DashboardState;
+      if (state.settings?.language) setLang(state.settings.language);
       if (!formProfile && state.defaultProfile) formProfile = state.defaultProfile;
       if (!silent) setToast("Synced live profiles & credits", "ok");
     }
@@ -502,268 +680,7 @@ async function attachPromptContext(text: string, label: string) {
   }
 }
 
-function renderDonut(models: Record<string, number>): string {
-  const entries = Object.entries(models).sort((a, b) => b[1] - a[1]);
-  const total = entries.reduce((s, [, v]) => s + v, 0);
-  if (total === 0) return `<div class="pt-empty-sm">No model generations recorded yet.</div>`;
-  const colors = ["#60a5fa", "#f59e0b", "#34d399", "#a78bfa", "#f472b6"];
-  const r = 42;
-  const c = 2 * Math.PI * r;
-  let offset = 0;
-  const arcs = entries
-    .map(([, val], idx) => {
-      const frac = val / total;
-      const dash = frac * c;
-      const svg = `<circle cx="56" cy="56" r="${r}" fill="none" stroke="${colors[idx % colors.length]}" stroke-width="11" stroke-dasharray="${dash} ${c - dash}" stroke-dashoffset="${-offset}" transform="rotate(-90 56 56)"/>`;
-      offset += dash;
-      return svg;
-    })
-    .join("");
-
-  const legend = entries
-    .map(([name, val], idx) => {
-      const pct = ((val / total) * 100).toFixed(1);
-      return `
-        <div class="pt-legend-row">
-          <span class="pt-legend-dot" style="background:${colors[idx % colors.length]}"></span>
-          <span class="pt-legend-name">${esc(name)}</span>
-          <span class="pt-legend-val">${val}</span>
-          <span class="pt-legend-pct">${pct}%</span>
-        </div>
-      `;
-    })
-    .join("");
-
-  return `
-    <div class="pt-donut-wrap">
-      <svg width="112" height="112" viewBox="0 0 112 112">
-        <circle cx="56" cy="56" r="${r}" fill="none" stroke="rgba(255,255,255,0.07)" stroke-width="11"/>
-        ${arcs}
-        <text x="56" y="54" text-anchor="middle" fill="currentColor" font-size="16" font-weight="700">${total}</text>
-        <text x="56" y="69" text-anchor="middle" fill="#9ca3af" font-size="10">Runs</text>
-      </svg>
-      <div class="pt-legend">${legend}</div>
-    </div>
-  `;
-}
-
-function renderAccountsTab(st: DashboardState): string {
-  const activeAcc = st.profiles.find((p) => p.isDefault) || st.profiles[0] || null;
-  const maxCreds = Math.max(
-    1,
-    ...st.profiles.map((p) => (typeof p.credits === "number" ? p.credits : 0))
-  );
-  const poolTotal = st.totalPoolCredits || 0;
-  const activePct =
-    activeAcc && typeof activeAcc.credits === "number" && poolTotal > 0
-      ? Math.min(100, Math.round((activeAcc.credits / poolTotal) * 100))
-      : 0;
-
-  const filtered = st.profiles.filter((p) => {
-    if (accountFilter === "active" && !p.isDefault) return false;
-    if (accountFilter === "has_credits" && !(typeof p.credits === "number" && p.credits > 0)) return false;
-    if (accountSearch.trim()) {
-      const q = accountSearch.toLowerCase();
-      return p.name.toLowerCase().includes(q) || (p.account || "").toLowerCase().includes(q);
-    }
-    return true;
-  });
-
-  return `
-    ${
-      activeAcc
-        ? `
-        <div class="pt-section-label">Current active Flow account</div>
-        <div class="pt-hero">
-          <div class="pt-hero-left">
-            <div class="pt-avatar" style="background:${avatarColor(activeAcc.name)}">${esc(initials(activeAcc.name, activeAcc.account))}</div>
-            <div>
-              <div class="pt-hero-name">${esc(activeAcc.name)}</div>
-              <div class="pt-hero-email">${esc(activeAcc.account || "Signed in via Chrome")}</div>
-            </div>
-          </div>
-          <div class="pt-gold-pill">✦ ${fmtNum(activeAcc.credits)} credits</div>
-        </div>
-
-        <div class="pt-card pt-quota-card">
-          <div class="pt-card-subhead">Google Flow Credit Pool</div>
-          <div class="pt-quota-grid">
-            <div class="pt-quota-col">
-              <div class="pt-quota-row">
-                <span>Active account share</span>
-                <strong>${activePct}% · ${fmtNum(activeAcc.credits)} cr</strong>
-              </div>
-              <div class="pt-bar"><div class="pt-bar-fill pt-bar-gold" style="width:${activePct}%"></div></div>
-              <div class="pt-quota-foot">Profile: ${esc(activeAcc.name)}</div>
-            </div>
-            <div class="pt-quota-col">
-              <div class="pt-quota-row">
-                <span>Total pool (${st.profiles.length} accounts)</span>
-                <strong>${fmtNum(poolTotal)} cr</strong>
-              </div>
-              <div class="pt-bar"><div class="pt-bar-fill pt-bar-green" style="width:100%"></div></div>
-              <div class="pt-quota-foot">Tracked spent: -${fmtNum(st.totalSpentTracked || 0)} cr</div>
-            </div>
-          </div>
-        </div>
-      `
-        : ""
-    }
-
-    <div class="pt-toolbar-head">
-      <div class="pt-section-title">Accounts (${st.profiles.length})</div>
-      <div class="pt-toolbar-right">
-        <button class="pt-btn pt-btn-accent" id="btn-open-add" ${busyAction ? "disabled" : ""}>+ Add account</button>
-      </div>
-    </div>
-
-    <div class="pt-filter-bar">
-      <input id="acc-search" class="pt-search" type="search" placeholder="Search accounts..." value="${esc(accountSearch)}" />
-      <div class="pt-pill-group">
-        <button class="pt-pill-tab ${accountFilter === "all" ? "active" : ""}" data-acc-filter="all">All ${st.profiles.length}</button>
-        <button class="pt-pill-tab ${accountFilter === "active" ? "active" : ""}" data-acc-filter="active">Active</button>
-        <button class="pt-pill-tab ${accountFilter === "has_credits" ? "active" : ""}" data-acc-filter="has_credits">Has Credits</button>
-      </div>
-    </div>
-
-    <div class="pt-table-wrap">
-      <table class="pt-table">
-        <thead>
-          <tr>
-            <th>Account</th>
-            <th>Credits Balance</th>
-            <th>Session</th>
-            <th>Last used</th>
-            <th style="text-align:right">Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${
-            filtered.length === 0
-              ? `<tr><td colspan="5" class="pt-empty-cell">No matching accounts. Click <strong>+ Add account</strong> to sign in with Chrome.</td></tr>`
-              : filtered
-                  .map((p) => {
-                    const pct =
-                      typeof p.credits === "number" ? Math.max(4, Math.round((p.credits / maxCreds) * 100)) : 0;
-                    const probe = authProbeResults[p.name];
-                    return `
-                      <tr class="${p.isDefault ? "pt-row-active" : ""}">
-                        <td>
-                          <div class="pt-acc-cell">
-                            <div class="pt-avatar pt-avatar-sm" style="background:${avatarColor(p.name)}">${esc(initials(p.name, p.account))}</div>
-                            <div>
-                              <div class="pt-acc-name">
-                                ${esc(p.name)}
-                                ${p.isDefault ? `<span class="pt-tag pt-tag-gold">Active</span>` : ""}
-                              </div>
-                              <div class="pt-acc-email">${esc(p.account || "—")}</div>
-                              ${probe ? `<div class="pt-probe ${probe.ok ? "ok-txt" : "err-txt"}">${esc(probe.text)}</div>` : ""}
-                            </div>
-                          </div>
-                        </td>
-                        <td>
-                          <div class="pt-cred-cell">
-                            <div class="pt-cred-pill">
-                              <span class="pt-cred-label">Flow</span>
-                              <span class="pt-cred-val">${typeof p.credits === "number" ? `${fmtNum(p.credits)} cr` : "N/A"}</span>
-                            </div>
-                            <div class="pt-mini-bar"><div class="pt-mini-fill" style="width:${pct}%"></div></div>
-                          </div>
-                        </td>
-                        <td>
-                          <span class="pt-dot-status ${p.sessionPresent ? "ok-txt" : "warn-txt"}">● ${p.sessionPresent ? "Ready" : "Signed out"}</span>
-                        </td>
-                        <td class="pt-muted">${p.isDefault ? "Active" : esc(fmtDate(p.lastUsed))}</td>
-                        <td style="text-align:right; white-space:nowrap;">
-                          ${!p.isDefault ? `<button class="pt-icon-btn pt-icon-switch" data-switch-profile="${esc(p.name)}" title="Switch to this account" ${busyAction ? "disabled" : ""}>Switch</button>` : ""}
-                          <button class="pt-icon-btn" data-verify-profile="${esc(p.name)}" title="Verify session" ${busyAction ? "disabled" : ""}>Verify</button>
-                          <button class="pt-icon-btn pt-icon-danger" data-remove-profile="${esc(p.name)}" title="Logout & remove profile" ${busyAction ? "disabled" : ""}>✕</button>
-                        </td>
-                      </tr>
-                    `;
-                  })
-                  .join("")
-          }
-        </tbody>
-      </table>
-    </div>
-  `;
-}
-
-function renderOverviewTab(st: DashboardState): string {
-  const outcomes = extractOutcomes(st.stats);
-  const totalRuns = outcomes.succeeded + outcomes.failed;
-  const history = Array.isArray(st.creditHistory) ? st.creditHistory.slice(0, 6) : [];
-
-  return `
-    <div class="pt-kpi-grid">
-      <div class="pt-card pt-kpi-card">
-        <div class="pt-kpi-top">
-          <span class="pt-kpi-label">Generations</span>
-          <span class="pt-kpi-badge">⇄</span>
-        </div>
-        <div class="pt-kpi-val">${fmtNum(totalRuns)}</div>
-        <div class="pt-kpi-sub">
-          <span class="ok-txt">● ${outcomes.succeeded} Success</span>
-          <span class="err-txt">● ${outcomes.failed} Failed</span>
-        </div>
-      </div>
-
-      <div class="pt-card pt-kpi-card">
-        <div class="pt-kpi-top">
-          <span class="pt-kpi-label">Active Credits</span>
-          <span class="pt-kpi-badge">✦</span>
-        </div>
-        <div class="pt-kpi-val gold-txt">${fmtNum(st.defaultCredits)}</div>
-        <div class="pt-kpi-sub pt-muted">
-          Pool: ${fmtNum(st.totalPoolCredits || 0)} cr across ${st.profiles.length} accounts
-        </div>
-      </div>
-
-      <div class="pt-card pt-kpi-card">
-        <div class="pt-kpi-top">
-          <span class="pt-kpi-label">Tracked Spent</span>
-          <span class="pt-kpi-badge">▤</span>
-        </div>
-        <div class="pt-kpi-val">${st.totalSpentTracked ? `-${fmtNum(st.totalSpentTracked)}` : "0"} <span style="font-size:13px;font-weight:500">cr</span></div>
-        <div class="pt-kpi-sub pt-muted">${history.length} logged operations</div>
-      </div>
-    </div>
-
-    <div class="pt-two-col">
-      <div class="pt-card">
-        <div class="pt-card-subhead">Model distribution</div>
-        ${renderDonut(outcomes.models)}
-      </div>
-
-      <div class="pt-card">
-        <div class="pt-card-subhead">Recent credit consumption</div>
-        ${
-          history.length === 0
-            ? `<div class="pt-empty-sm">Credit deltas will appear here automatically each time you generate or edit a video via Flow.</div>`
-            : `<div class="pt-hist-list">
-                ${history
-                  .map(
-                    (h) => `
-                    <div class="pt-hist-item">
-                      <div>
-                        <div class="pt-hist-title">${esc([h.action, h.model].filter(Boolean).join(" · ") || "generation")}</div>
-                        <div class="pt-muted" style="font-size:11px">${esc(h.profile)} · ${esc(fmtDate(h.timestamp))}${h.note ? ` · ${esc(h.note)}` : ""}</div>
-                      </div>
-                      <div style="text-align:right">
-                        <div class="gold-txt" style="font-weight:700">${typeof h.creditsUsed === "number" ? `-${fmtNum(h.creditsUsed)} cr` : "—"}</div>
-                        <div class="pt-muted" style="font-size:11px">left ${fmtNum(h.creditsAfter)}</div>
-                      </div>
-                    </div>
-                  `
-                  )
-                  .join("")}
-              </div>`
-        }
-      </div>
-    </div>
-  `;
-}
+function _legacyRemoved() { return ""; }
 
 function renderGenerationsTab(st: DashboardState, canMessage: boolean): string {
   const allMedia = [...st.videos, ...st.images].sort((a, b) =>
@@ -992,31 +909,37 @@ function render() {
   const canAttach = Boolean(caps?.updateModelContext);
 
   if (!state) {
-    root.innerHTML = `<div class="pt-shell"><div class="pt-loading"><span class="pt-spin"></span> Loading GFlow Studio...</div></div>`;
+    root.innerHTML = `<div class="pt-shell"><div class="pt-loading"><span class="pt-spin"></span> ${esc(t("common.loading"))}</div></div>`;
     return;
   }
 
+  const settings = getActiveSettings();
+  const shellClass = settings.compactLayout ? "pt-shell pt-compact" : "pt-shell";
+
   root.innerHTML = `
-    <div class="pt-shell">
+    <div class="${shellClass}">
       <header class="pt-header">
         <div class="pt-brand">
           <div class="pt-brand-icon">✦</div>
           <span class="pt-brand-name">GFlow Studio</span>
-          <button class="pt-ver-btn" id="btn-check-update" title="Check for GFlow Studio updates" ${checkingUpdate || applyingUpdate ? "disabled" : ""}>
+          <button class="pt-ver-btn" id="btn-check-update" title="${esc(t("update.checkTitle"))}" ${checkingUpdate || applyingUpdate ? "disabled" : ""}>
             v${esc(state.pluginVersion || "1.3.0")} · cli ${esc(state.version)}
           </button>
         </div>
 
         <nav class="pt-nav">
-          <button class="pt-nav-btn ${activeTab === "overview" ? "active" : ""}" data-tab="overview">Overview</button>
-          <button class="pt-nav-btn ${activeTab === "generations" ? "active" : ""}" data-tab="generations">Generations</button>
-          <button class="pt-nav-btn ${activeTab === "accounts" ? "active" : ""}" data-tab="accounts">Accounts & Credits</button>
-          <button class="pt-nav-btn ${activeTab === "generate" ? "active" : ""}" data-tab="generate">Quick Generate</button>
-          <button class="pt-nav-btn ${activeTab === "film" ? "active" : ""}" data-tab="film">Film</button>
-          <button class="pt-nav-btn ${activeTab === "usage" ? "active" : ""}" data-tab="usage">Usage</button>
+          <button class="pt-nav-btn ${activeTab === "overview" ? "active" : ""}" data-tab="overview">${esc(t("nav.overview"))}</button>
+          <button class="pt-nav-btn ${activeTab === "requests" ? "active" : ""}" data-tab="requests">${esc(t("nav.requests"))}</button>
+          <button class="pt-nav-btn ${activeTab === "accounts" ? "active" : ""}" data-tab="accounts">${esc(t("nav.accounts"))}</button>
+          <button class="pt-nav-btn ${activeTab === "generations" ? "active" : ""}" data-tab="generations">${esc(t("nav.generations"))}</button>
+          <button class="pt-nav-btn ${activeTab === "generate" ? "active" : ""}" data-tab="generate">${esc(t("nav.generate"))}</button>
+          <button class="pt-nav-btn ${activeTab === "film" ? "active" : ""}" data-tab="film">${esc(t("nav.film"))}</button>
+          <button class="pt-nav-btn ${activeTab === "usage" ? "active" : ""}" data-tab="usage">${esc(t("nav.usage"))}</button>
+          <button class="pt-nav-btn ${activeTab === "pricing" ? "active" : ""}" data-tab="pricing">${esc(t("nav.pricing"))}</button>
+          <button class="pt-nav-btn ${activeTab === "settings" ? "active" : ""}" data-tab="settings">${esc(t("nav.settings"))}</button>
         </nav>
 
-        <button class="pt-refresh-btn" id="btn-refresh" title="Refresh live data" ${busyAction ? "disabled" : ""}>↻</button>
+        <button class="pt-refresh-btn" id="btn-refresh" title="${esc(t("common.refresh"))}" ${busyAction ? "disabled" : ""}>↻</button>
       </header>
 
       ${busyAction ? `<div class="pt-banner pt-banner-info"><span class="pt-spin"></span> ${esc(busyAction)}</div>` : ""}
@@ -1025,17 +948,17 @@ function render() {
         updateInfo?.status === "available" && !updateDismissed && !applyingUpdate
           ? `<div class="pt-banner pt-banner-info pt-update-banner">
               <div class="pt-update-copy">
-                <strong>Update available: v${esc(updateInfo.latestVersion)}</strong>
-                <span>(current v${esc(updateInfo.currentVersion)})</span>
+                <strong>${esc(t("update.available", { version: updateInfo.latestVersion || "" }))}</strong>
+                <span>(${esc(t("update.current", { version: updateInfo.currentVersion || "" }))})</span>
               </div>
               <div class="pt-update-actions">
-                <button class="pt-btn-sm pt-btn-primary" id="btn-apply-update">Update now</button>
+                <button class="pt-btn-sm pt-btn-primary" id="btn-apply-update">${esc(t("update.updateNow"))}</button>
                 ${
                   updateInfo.releaseUrl
-                    ? `<a class="pt-btn-sm pt-link-btn" href="${esc(updateInfo.releaseUrl)}" target="_blank" rel="noreferrer">Release notes</a>`
+                    ? `<a class="pt-btn-sm pt-link-btn" href="${esc(updateInfo.releaseUrl)}" target="_blank" rel="noreferrer">${esc(t("update.releaseNotes"))}</a>`
                     : ""
                 }
-                <button class="pt-btn-sm pt-dismiss-btn" id="btn-dismiss-update" title="Dismiss">✕</button>
+                <button class="pt-btn-sm pt-dismiss-btn" id="btn-dismiss-update" title="${esc(t("common.close"))}">✕</button>
               </div>
             </div>`
           : ""
@@ -1044,20 +967,31 @@ function render() {
         updateInfo?.status === "updated" && !applyingUpdate
           ? `<div class="pt-banner pt-banner-ok pt-update-banner">
               <div class="pt-update-copy">
-                <strong>✓ Updated to v${esc(updateInfo.latestVersion)}!</strong>
-                <span>Restart or reload Antigravity to load the new version.</span>
+                <strong>✓ ${esc(t("update.updated", { version: updateInfo.latestVersion || "" }))}</strong>
+                <span>${esc(t("update.restartHint"))}</span>
               </div>
             </div>`
           : ""
       }
 
       <main class="pt-main">
-        ${activeTab === "overview" ? renderOverviewTab(state) : ""}
+        ${activeTab === "overview" ? renderAnalyticsOverview(state as any, sharedUsageData) : ""}
+        ${activeTab === "requests" ? renderRequestsTab(state as any, sharedUsageData) : ""}
+        ${activeTab === "accounts" ? renderAccountsTab(state as any, settings) : ""}
         ${activeTab === "generations" ? renderGenerationsTab(state, canMessage) : ""}
-        ${activeTab === "accounts" ? renderAccountsTab(state) : ""}
         ${activeTab === "generate" ? renderGenerateTab(state, canMessage, canAttach) : ""}
         ${activeTab === "film" ? renderFilmTab() : ""}
         ${activeTab === "usage" ? renderUsageTab() : ""}
+        ${activeTab === "pricing" ? renderPricingTab(state as any) : ""}
+        ${
+          activeTab === "settings"
+            ? renderSettingsTab(settings, updateInfo as any, sharedTrackerStatus, {
+                name: "GFlow Studio",
+                pluginVersion: state.pluginVersion,
+                version: state.version,
+              })
+            : ""
+        }
       </main>
       ${renderAddModal()}
     </div>
@@ -1078,37 +1012,28 @@ function render() {
     });
   });
 
+  if (activeTab === "overview") {
+    bindAnalyticsOverview(root);
+    void ensureUsageData();
+  }
+  if (activeTab === "requests") {
+    bindRequestsTab(root);
+    void ensureUsageData();
+  }
+  if (activeTab === "accounts") {
+    bindAccountsTab(root);
+  }
+  if (activeTab === "pricing") {
+    bindPricingTab(root);
+  }
+  if (activeTab === "settings") {
+    bindSettingsTab(root);
+    void ensureUsageData();
+  }
   if (activeTab === "film") bindFilmTab(root);
   if (activeTab === "usage") {
     bindUsageTab(root);
     if (!usageLoaded()) loadUsage();
-  }
-
-  // Accounts tab events
-  if (activeTab === "accounts") {
-    document.getElementById("btn-open-add")?.addEventListener("click", () => {
-      showAddModal = true;
-      render();
-    });
-    document.getElementById("acc-search")?.addEventListener("input", (e) => {
-      accountSearch = (e.target as HTMLInputElement).value;
-      render();
-    });
-    root.querySelectorAll<HTMLButtonElement>("[data-acc-filter]").forEach((b) => {
-      b.addEventListener("click", () => {
-        accountFilter = b.dataset.accFilter as any;
-        render();
-      });
-    });
-    root.querySelectorAll<HTMLButtonElement>("[data-switch-profile]").forEach((b) => {
-      b.addEventListener("click", () => switchProfile(b.dataset.switchProfile!));
-    });
-    root.querySelectorAll<HTMLButtonElement>("[data-verify-profile]").forEach((b) => {
-      b.addEventListener("click", () => verifyProfile(b.dataset.verifyProfile!));
-    });
-    root.querySelectorAll<HTMLButtonElement>("[data-remove-profile]").forEach((b) => {
-      b.addEventListener("click", () => removeProfile(b.dataset.removeProfile!));
-    });
   }
 
   // Modal events
@@ -1216,9 +1141,17 @@ app.ontoolresult = (result: any) => {
   const sc = result?.structuredContent;
   if (sc && typeof sc === "object") {
     state = sc as DashboardState;
-    if (sc.initialTab) activeTab = sc.initialTab;
+    if (state.settings?.language) setLang(state.settings.language);
+    if (sc.initialTab) {
+      activeTab = sc.initialTab;
+      initialTabApplied = true;
+    } else if (!initialTabApplied && state.settings?.defaultTab) {
+      activeTab = state.settings.defaultTab as any;
+      initialTabApplied = true;
+    }
     if (!formProfile && state.defaultProfile) formProfile = state.defaultProfile;
     render();
+    if (activeTab === "overview" || activeTab === "requests") void ensureUsageData();
     if (state.stale && !backgroundSyncStarted) {
       backgroundSyncStarted = true;
       void refreshDashboard({ silent: true });
@@ -1241,7 +1174,9 @@ async function boot() {
     backgroundSyncStarted = true;
     void refreshDashboard({ silent: true });
   }
-  void checkPluginUpdate(false);
+  if (getActiveSettings().autoCheckUpdate !== false) {
+    void checkPluginUpdate(false);
+  }
 }
 
 boot();

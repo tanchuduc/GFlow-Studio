@@ -38,6 +38,7 @@ const include = [
   "studio/src",
   "studio/build.mjs",
   "studio/server.mjs",
+  "studio/tracker.mjs",
   "studio/updater.mjs",
   "studio/package.json",
   "studio/package-lock.json",

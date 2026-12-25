@@ -1,4 +1,4 @@
-﻿import { execFile } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { installTask, readSnapshots, takeSnapshot, taskInstalled, uninstallTask } from "./tracker.mjs";
 import { applyUpdate, checkForUpdates, readPluginMeta } from "./updater.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -194,6 +195,7 @@ async function listProfiles(includeCredits = true, { forceCredits = false } = {}
         lastUsed: String(p.last_used || p.last_used_at || ""),
         dir: String(p.profile_dir || p.dir || ""),
         credits: null,
+        subscriptionCredits: null,
         creditsError: null,
       }));
     }
@@ -229,6 +231,7 @@ async function listProfiles(includeCredits = true, { forceCredits = false } = {}
           lastUsed: "",
           dir,
           credits: null,
+          subscriptionCredits: null,
           creditsError: null,
         });
       }
@@ -250,6 +253,7 @@ async function listProfiles(includeCredits = true, { forceCredits = false } = {}
         ...p,
         account: p.account || cr.email || "",
         credits: cr.credits,
+        subscriptionCredits: cr.subscriptionCredits ?? null,
         creditsError: cr.ok ? null : cr.error,
       };
     });
@@ -295,8 +299,189 @@ async function writeDashboardDiskCache(data) {
   }
 }
 
+const ACTIVITY_PATH = path.join(DATA_DIR, "google-activity.json");
+const SETTINGS_PATH = path.join(DATA_DIR, "usage-settings.json");
+const DEFAULT_SETTINGS = {
+  language: "vi",
+  defaultTab: "overview",
+  compactLayout: false,
+  autoCheckUpdate: true,
+  updateChannel: "stable",
+  updateCheckIntervalHours: 12,
+  lowCreditThreshold: 500,
+  trackerMinutes: 10,
+};
+
+async function readStore() {
+  try {
+    const parsed = JSON.parse(await fs.readFile(ACTIVITY_PATH, "utf8"));
+    return {
+      entries: Array.isArray(parsed.entries) ? parsed.entries : [],
+      meta: parsed.meta && typeof parsed.meta === "object" ? parsed.meta : {},
+    };
+  } catch {
+    return { entries: [], meta: {} };
+  }
+}
+
+async function readActivity() {
+  return (await readStore()).entries;
+}
+
+async function writeStore(entries, meta) {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  await fs.writeFile(ACTIVITY_PATH, JSON.stringify({ entries, meta }), "utf8");
+}
+
+// CSV columns: iso_timestamp,type,amount  (header optional). Type "flow" or "ai".
+function parseActivityCsv(csv) {
+  const rows = [];
+  for (const line of String(csv || "").split(/\r?\n/)) {
+    const m = line.trim().match(/^"?(\d{4}-\d{2}-\d{2}T[\d:.]+Z?)"?\s*,\s*"?([^",]*)"?\s*,\s*"?(-?\d+)"?/);
+    if (!m) continue;
+    const t = new Date(m[1].endsWith("Z") || /[+-]\d\d:\d\d$/.test(m[1]) ? m[1] : m[1] + "Z");
+    if (Number.isNaN(t.getTime())) continue;
+    const kind = /flow/i.test(m[2]) ? "flow" : "ai";
+    rows.push({ t: t.toISOString(), k: kind, n: Number(m[3]) });
+  }
+  return rows;
+}
+
+async function readSettings() {
+  try {
+    const parsed = JSON.parse(await fs.readFile(SETTINGS_PATH, "utf8"));
+    const labels = parsed.labels && typeof parsed.labels === "object" ? parsed.labels : {};
+    const rawSettings = parsed.settings && typeof parsed.settings === "object" ? parsed.settings : {};
+    return {
+      labels,
+      settings: { ...DEFAULT_SETTINGS, ...rawSettings },
+    };
+  } catch {
+    return { labels: {}, settings: { ...DEFAULT_SETTINGS } };
+  }
+}
+
+async function writeSettingsFile({ labels, settings }) {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  await fs.writeFile(SETTINGS_PATH, JSON.stringify({ labels, settings }, null, 2), "utf8");
+}
+
+function computeProfileSpendMetrics(profile, { googleEntries, trackerSnapshots, ledgerHistory, now }) {
+  const emailLower = profile.account ? profile.account.toLowerCase() : "";
+  const startOfTodayDate = new Date(now);
+  startOfTodayDate.setHours(0, 0, 0, 0);
+  const startOfToday = startOfTodayDate.getTime();
+  const cutoff7d = now - 7 * 86_400_000;
+  const cutoff30d = now - 30 * 86_400_000;
+
+  const sumEvents = (events) => {
+    let spentToday = 0;
+    let spent7d = 0;
+    let spent30d = 0;
+    let spentTotal = 0;
+    for (const ev of events) {
+      if (!(ev.amount > 0)) continue;
+      spentTotal += ev.amount;
+      if (Number.isFinite(ev.ts)) {
+        if (ev.ts >= startOfToday) spentToday += ev.amount;
+        if (ev.ts >= cutoff7d) spent7d += ev.amount;
+        if (ev.ts >= cutoff30d) spent30d += ev.amount;
+      }
+    }
+    return { spentToday, spent7d, spent30d, spentTotal };
+  };
+
+  // 1. Prefer Google One activity store (matched by email or profile name)
+  const gEvents = [];
+  for (const e of googleEntries) {
+    if (e.k !== "flow" || typeof e.n !== "number" || e.n >= 0) continue;
+    const acc = String(e.a || "");
+    if ((emailLower && acc.toLowerCase() === emailLower) || acc === profile.name) {
+      gEvents.push({ ts: Date.parse(e.t || ""), amount: -e.n });
+    }
+  }
+
+  let metrics;
+  if (gEvents.length > 0) {
+    metrics = sumEvents(gEvents);
+  } else {
+    // 2. Fallback to tracker balance drops
+    const snaps = trackerSnapshots
+      .filter((r) => {
+        if (typeof r.c !== "number") return false;
+        const rEmail = r.e ? String(r.e).toLowerCase() : "";
+        return r.p === profile.name || (emailLower && rEmail === emailLower);
+      })
+      .map((r) => ({ ts: Date.parse(r.t || ""), c: r.c }))
+      .filter((r) => Number.isFinite(r.ts))
+      .sort((a, b) => a.ts - b.ts);
+
+    const drops = [];
+    for (let i = 1; i < snaps.length; i++) {
+      const diff = snaps[i - 1].c - snaps[i].c;
+      if (diff > 0) {
+        drops.push({ ts: snaps[i].ts, amount: diff });
+      }
+    }
+
+    if (drops.length > 0) {
+      metrics = sumEvents(drops);
+    } else {
+      // 3. Fallback to local ledger history
+      const lEvents = [];
+      for (const h of ledgerHistory) {
+        if (typeof h.creditsUsed !== "number" || h.creditsUsed <= 0) continue;
+        const hEmail = h.email ? String(h.email).toLowerCase() : "";
+        if (h.profile === profile.name || (emailLower && hEmail === emailLower)) {
+          lEvents.push({ ts: Date.parse(h.timestamp || ""), amount: h.creditsUsed });
+        }
+      }
+      metrics = sumEvents(lEvents);
+    }
+  }
+
+  const avgDailySpent =
+    metrics.spent7d > 0
+      ? Math.round(metrics.spent7d / 7)
+      : metrics.spent30d > 0
+        ? Math.round(metrics.spent30d / 30)
+        : 0;
+  const estimatedDaysLeft =
+    typeof profile.credits === "number" && avgDailySpent > 0
+      ? Math.round((profile.credits / avgDailySpent) * 10) / 10
+      : null;
+  const cycleTotal =
+    typeof profile.subscriptionCredits === "number" && profile.subscriptionCredits > 0
+      ? profile.subscriptionCredits
+      : typeof profile.credits === "number"
+        ? profile.credits + metrics.spent30d
+        : null;
+
+  return {
+    ...profile,
+    spentToday: metrics.spentToday,
+    spent7d: metrics.spent7d,
+    spent30d: metrics.spent30d,
+    spentTotal: metrics.spentTotal,
+    avgDailySpent,
+    estimatedDaysLeft,
+    cycleTotal,
+  };
+}
+
 async function getDashboardData(limit = 25, { forceCredits = false } = {}) {
-  const [pluginMeta, version, profiles, statsRes, videosRes, imagesRes, ledger] = await Promise.all([
+  const [
+    pluginMeta,
+    version,
+    rawProfiles,
+    statsRes,
+    videosRes,
+    imagesRes,
+    ledger,
+    store,
+    trackerSnapshots,
+    settingsData,
+  ] = await Promise.all([
     getCachedPluginMeta(),
     getCliVersion(),
     listProfiles(true, { forceCredits }),
@@ -304,7 +489,20 @@ async function getDashboardData(limit = 25, { forceCredits = false } = {}) {
     runGflow(["data", "list", "videos", "--limit", String(limit), "--json"], 12000),
     runGflow(["data", "list", "images", "--limit", String(limit), "--json"], 12000),
     readLedger(),
+    readStore(),
+    readSnapshots(DATA_DIR),
+    readSettings(),
   ]);
+
+  const now = Date.now();
+  const profiles = rawProfiles.map((p) =>
+    computeProfileSpendMetrics(p, {
+      googleEntries: store.entries,
+      trackerSnapshots,
+      ledgerHistory: ledger.history,
+      now,
+    })
+  );
 
   const statsJson = statsRes.ok ? parseJsonSafe(statsRes.stdout) : null;
   const videos = parseNdjson(videosRes.stdout);
@@ -363,7 +561,8 @@ async function getDashboardData(limit = 25, { forceCredits = false } = {}) {
     totalPoolCredits,
     totalSpentTracked,
     profiles,
-    creditHistory: ledger.history.slice(0, 50),
+    creditHistory: ledger.history.slice(0, 200),
+    settings: settingsData.settings,
     stats: statsJson,
     videos: hydratedVideos,
     images: hydratedImages,
@@ -392,12 +591,17 @@ async function getFastDashboardData() {
     return { ...cachedDashboard, stale };
   }
 
-  const diskCache = await readDashboardDiskCache();
+  const [diskCache, settingsData] = await Promise.all([readDashboardDiskCache(), readSettings()]);
   if (diskCache) {
-    cachedDashboard = diskCache;
-    const diskTs = Date.parse(diskCache.updatedAt || "");
+    const hydratedCache = {
+      ...diskCache,
+      creditHistory: Array.isArray(diskCache.creditHistory) ? diskCache.creditHistory.slice(0, 200) : [],
+      settings: diskCache.settings ? { ...DEFAULT_SETTINGS, ...diskCache.settings } : settingsData.settings,
+    };
+    cachedDashboard = hydratedCache;
+    const diskTs = Date.parse(hydratedCache.updatedAt || "");
     cachedDashboardAt = Number.isFinite(diskTs) ? diskTs : 0;
-    return { ...diskCache, stale: true };
+    return { ...hydratedCache, stale: true };
   }
 
   const [pluginMeta, ledger] = await Promise.all([getCachedPluginMeta(), readLedger()]);
@@ -413,7 +617,8 @@ async function getFastDashboardData() {
     totalPoolCredits: 0,
     totalSpentTracked,
     profiles: [],
-    creditHistory: ledger.history.slice(0, 50),
+    creditHistory: ledger.history.slice(0, 200),
+    settings: settingsData.settings,
     stats: null,
     videos: [],
     images: [],
@@ -502,7 +707,7 @@ server.registerTool(
     description:
       "Open the interactive GFlow Studio UI to inspect/switch/add Google Flow accounts, monitor live credits and consumption history, browse local media generations, and compose prompts.",
     inputSchema: {
-      tab: z.enum(["overview", "generations", "accounts", "generate", "film", "usage"]).optional(),
+      tab: z.enum(["overview", "requests", "accounts", "generations", "generate", "film", "usage", "pricing", "settings"]).optional(),
       limit: z.number().int().min(1).max(100).optional(),
     },
     _meta: {
@@ -607,7 +812,7 @@ server.registerTool(
           creditsUsed,
         };
         ledger.history.unshift(entry);
-        ledger.history = ledger.history.slice(0, 100);
+        ledger.history = ledger.history.slice(0, 500);
         // Update snapshot to latest balance so consecutive calls stay accurate
         ledger.snapshots[profKey] = {
           credits: creditInfo.credits,
@@ -894,44 +1099,44 @@ server.registerTool(
   }
 );
 
-// ---- Usage tab: Google One activity log (account-wide) + local ledger (this machine) ----
-const ACTIVITY_PATH = path.join(DATA_DIR, "google-activity.json");
-
-async function readActivity() {
-  try {
-    const parsed = JSON.parse(await fs.readFile(ACTIVITY_PATH, "utf8"));
-    return Array.isArray(parsed.entries) ? parsed.entries : [];
-  } catch {
-    return [];
+// ---- background balance tracker (also runnable from Task Scheduler via tracker.mjs) ----
+const initialSettingsData = await readSettings();
+const TRACK_MINUTES = Number(process.env.GFLOW_TRACK_MINUTES ?? initialSettingsData.settings.trackerMinutes ?? 10);
+let trackerState = { running: false, minutes: TRACK_MINUTES, lastAt: null, lastOk: null, lastError: null, lastWritten: 0 };
+let trackerTimer = null;
+async function runTrackerOnce() {
+  const r = await takeSnapshot(DATA_DIR);
+  trackerState = { ...trackerState, lastAt: new Date().toISOString(), lastOk: r.ok, lastError: r.ok ? null : r.error, lastWritten: r.written };
+  return r;
+}
+function configureTracker(minutes, { runInitial = false } = {}) {
+  if (trackerTimer) {
+    clearInterval(trackerTimer);
+    trackerTimer = null;
+  }
+  const m = Number.isFinite(Number(minutes)) ? Math.max(0, Math.round(Number(minutes))) : 0;
+  trackerState = { ...trackerState, minutes: m, running: m > 0 };
+  if (m > 0) {
+    if (runInitial) {
+      setTimeout(() => runTrackerOnce().catch(() => {}), 15000);
+    }
+    trackerTimer = setInterval(() => runTrackerOnce().catch(() => {}), m * 60000);
+    trackerTimer.unref?.();
   }
 }
-
-async function writeActivity(entries) {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.writeFile(ACTIVITY_PATH, JSON.stringify({ entries }), "utf8");
-}
-
-// CSV columns: iso_timestamp,type,amount  (header optional). Type "flow" or "ai".
-function parseActivityCsv(csv) {
-  const rows = [];
-  for (const line of String(csv || "").split(/\r?\n/)) {
-    const m = line.trim().match(/^"?(\d{4}-\d{2}-\d{2}T[\d:.]+Z?)"?\s*,\s*"?([^",]*)"?\s*,\s*"?(-?\d+)"?/);
-    if (!m) continue;
-    const t = new Date(m[1].endsWith("Z") || /[+-]\d\d:\d\d$/.test(m[1]) ? m[1] : m[1] + "Z");
-    if (Number.isNaN(t.getTime())) continue;
-    const kind = /flow/i.test(m[2]) ? "flow" : "ai";
-    rows.push({ t: t.toISOString(), k: kind, n: Number(m[3]) });
-  }
-  return rows;
-}
+configureTracker(TRACK_MINUTES, { runInitial: true });
 
 async function usagePayload(extra = {}) {
-  const [entries, ledger] = await Promise.all([readActivity(), readLedger()]);
+  const [store, ledger, settingsData] = await Promise.all([readStore(), readLedger(), readSettings()]);
+  const entries = store.entries;
   const accounts = [...new Set(entries.map((e) => e.a))].sort();
   return {
     google: entries.filter((e) => e.k === "flow"),
     accounts,
-    ledger: (ledger.history || []).map((h) => ({
+    meta: store.meta,
+    tracker: (await readSnapshots(DATA_DIR)).map((r) => ({ t: r.t, p: r.p, e: r.e, c: r.c })),
+    labels: settingsData.labels,
+    ledger: (ledger.history || []).slice(0, 500).map((h) => ({
       t: h.timestamp,
       profile: h.profile,
       used: h.creditsUsed,
@@ -942,6 +1147,107 @@ async function usagePayload(extra = {}) {
     ...extra,
   };
 }
+
+server.registerTool(
+  "app_tracker_status",
+  {
+    title: "Balance tracker status",
+    description: "Status of the background credit-balance tracker and the optional scheduled task.",
+    inputSchema: { action: z.enum(["status", "now", "install", "uninstall"]).default("status"), minutes: z.number().int().min(5).max(240).optional() },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async ({ action, minutes }) => {
+    let message = "";
+    if (action === "now") {
+      const r = await runTrackerOnce();
+      message = r.ok ? `Snapshot taken (${r.written} change(s) recorded).` : `Snapshot failed: ${r.error}`;
+    } else if (action === "install") {
+      message = (await installTask(DATA_DIR, minutes || 15)).message;
+    } else if (action === "uninstall") {
+      message = (await uninstallTask()).message;
+    }
+    const data = await usagePayload();
+    return {
+      content: [{ type: "text", text: message || "ok" }],
+      structuredContent: { ...data, ok: true, message, trackerStatus: { ...trackerState, scheduled: await taskInstalled() } },
+    };
+  }
+);
+
+server.registerTool(
+  "app_usage_settings_set",
+  {
+    title: "Save cost to model labels",
+    description: "Save the credit-amount to model-label mapping used by the Usage breakdown.",
+    inputSchema: { labels: z.record(z.string().max(80)) },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async ({ labels }) => {
+    const clean = {};
+    for (const [k, v] of Object.entries(labels)) if (/^\d+$/.test(k) && String(v).trim()) clean[k] = String(v).trim();
+    const existing = await readSettings();
+    await writeSettingsFile({ labels: clean, settings: existing.settings });
+    const data = await usagePayload();
+    return { content: [{ type: "text", text: "Saved." }], structuredContent: { ...data, ok: true, message: "Labels saved." } };
+  }
+);
+
+server.registerTool(
+  "app_get_settings",
+  {
+    title: "Get GFlow Studio settings",
+    description: "Return saved GFlow Studio preferences and defaults.",
+    inputSchema: {},
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async () => {
+    const { settings } = await readSettings();
+    return {
+      content: [{ type: "text", text: "Settings loaded." }],
+      structuredContent: { ok: true, settings },
+    };
+  }
+);
+
+server.registerTool(
+  "app_save_settings",
+  {
+    title: "Save GFlow Studio settings",
+    description: "Persist partial GFlow Studio settings while preserving existing settings and usage labels.",
+    inputSchema: {
+      settings: z.object({
+        language: z.string().min(2).max(16).optional(),
+        defaultTab: z.enum(["overview", "generations", "accounts", "generate", "film", "usage"]).optional(),
+        compactLayout: z.boolean().optional(),
+        autoCheckUpdate: z.boolean().optional(),
+        updateChannel: z.enum(["stable", "beta"]).optional(),
+        updateCheckIntervalHours: z.number().int().min(1).max(168).optional(),
+        lowCreditThreshold: z.number().int().min(0).max(1_000_000).optional(),
+        trackerMinutes: z.number().int().min(0).max(240).optional(),
+      }),
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async ({ settings }) => {
+    const existing = await readSettings();
+    const nextSettings = { ...existing.settings, ...settings };
+    await writeSettingsFile({ labels: existing.labels, settings: nextSettings });
+    if (
+      settings.trackerMinutes !== undefined &&
+      settings.trackerMinutes !== existing.settings.trackerMinutes &&
+      !process.env.GFLOW_TRACK_MINUTES
+    ) {
+      configureTracker(nextSettings.trackerMinutes);
+    }
+    if (cachedDashboard) {
+      cachedDashboard = { ...cachedDashboard, settings: nextSettings };
+    }
+    return {
+      content: [{ type: "text", text: "Settings saved." }],
+      structuredContent: { ok: true, settings: nextSettings },
+    };
+  }
+);
 
 server.registerTool(
   "app_usage_get",
@@ -974,12 +1280,16 @@ server.registerTool(
       const data = await usagePayload({ ok: false });
       return { content: [{ type: "text", text: "No valid rows found. Expected lines like 2026-12-24T09:30:17+07:00,Google Flow credits,-9" }], structuredContent: { ...data, ok: false, message: "No valid rows found in the CSV." } };
     }
+    const totalMatch = String(csv).match(/^#\s*total\s*=\s*(\d+)/m);
     const times = rows.map((r) => r.t).sort();
     const lo = times[0];
     const hi = times[times.length - 1];
-    const kept = (await readActivity()).filter((e) => !(e.a === account && e.t >= lo && e.t <= hi));
+    const store = await readStore();
+    const kept = store.entries.filter((e) => !(e.a === account && e.t >= lo && e.t <= hi));
     const merged = kept.concat(rows.map((r) => ({ a: account, ...r })));
-    await writeActivity(merged);
+    const have = merged.filter((e) => e.a === account).length;
+    store.meta[account] = { expected: totalMatch ? Number(totalMatch[1]) : null, have, importedAt: new Date().toISOString() };
+    await writeStore(merged, store.meta);
     const flow = rows.filter((r) => r.k === "flow");
     const data = await usagePayload();
     return {
@@ -998,7 +1308,9 @@ server.registerTool(
     _meta: { ui: { visibility: ["app"] } },
   },
   async ({ account }) => {
-    await writeActivity((await readActivity()).filter((e) => e.a !== account));
+    const store = await readStore();
+    delete store.meta[account];
+    await writeStore(store.entries.filter((e) => e.a !== account), store.meta);
     const data = await usagePayload();
     return { content: [{ type: "text", text: `Cleared ${account}.` }], structuredContent: { ...data, ok: true, message: `Cleared ${account}.` } };
   }
@@ -1011,11 +1323,18 @@ server.registerTool(
     description: "Check GitHub Releases for a newer version of GFlow Studio.",
     inputSchema: {
       force: z.boolean().optional(),
+      channel: z.enum(["stable", "beta"]).optional(),
     },
     _meta: { ui: { visibility: ["app"] } },
   },
-  async ({ force }) => {
-    const info = await checkForUpdates({ dataDir: DATA_DIR, force: Boolean(force) });
+  async ({ force, channel } = {}) => {
+    const { settings } = await readSettings();
+    const info = await checkForUpdates({
+      dataDir: DATA_DIR,
+      force: Boolean(force),
+      channel: channel || settings.updateChannel || "stable",
+      intervalHours: settings.updateCheckIntervalHours ?? 12,
+    });
     return {
       content: [{ type: "text", text: `Update status: ${info.status}` }],
       structuredContent: info,
@@ -1033,11 +1352,77 @@ server.registerTool(
     },
     _meta: { ui: { visibility: ["app"] } },
   },
-  async ({ expectedVersion }) => {
-    const res = await applyUpdate({ dataDir: DATA_DIR, expectedVersion });
+  async ({ expectedVersion } = {}) => {
+    const { settings } = await readSettings();
+    const res = await applyUpdate({
+      dataDir: DATA_DIR,
+      expectedVersion,
+      channel: settings.updateChannel || "stable",
+    });
     return {
       content: [{ type: "text", text: res.message || res.status }],
       structuredContent: res,
+    };
+  }
+);
+
+// ---- Exporter script served by the server (never stale) + copied to the OS clipboard from here ----
+const SNIPPET_PATH = path.join(__dirname, "google-one-export.snippet");
+
+function cutoffExpr(cutoff) {
+  if (cutoff === "all") return "null";
+  if (cutoff === "30d") return "new Date(Date.now() - 30 * 86400000)";
+  if (cutoff === "90d") return "new Date(Date.now() - 90 * 86400000)";
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(cutoff || ""));
+  if (m) return `new Date(${Number(m[1])}, ${Number(m[2]) - 1}, ${Number(m[3])})`;
+  return "new Date(new Date().getFullYear(), new Date().getMonth(), 1)"; // month
+}
+
+async function buildExporterScript(cutoff) {
+  const src = (await fs.readFile(SNIPPET_PATH, "utf8")).replace(/^\uFEFF/, "");
+  return src.replace(/const CUTOFF = .*; \/\/ @cutoff/, `const CUTOFF = ${cutoffExpr(cutoff)}; // @cutoff`);
+}
+
+async function copyToClipboard(text) {
+  try {
+    if (process.platform === "win32") {
+      const tmp = path.join(os.tmpdir(), `gflow-exporter-${process.pid}.js`);
+      await fs.writeFile(tmp, text, "utf8");
+      await execFileAsync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", `Get-Content -Raw -Encoding UTF8 -LiteralPath '${tmp.replace(/'/g, "''")}' | Set-Clipboard`],
+        { timeout: 15000, windowsHide: true }
+      );
+      await fs.rm(tmp, { force: true });
+      return true;
+    }
+    if (process.platform === "darwin") {
+      await new Promise((resolve, reject) => {
+        const p = execFile("pbcopy", [], (e) => (e ? reject(e) : resolve()));
+        p.stdin.end(text);
+      });
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+server.registerTool(
+  "app_usage_script",
+  {
+    title: "Get exporter script and copy it to the clipboard",
+    description: "Return the Google One activity exporter script with the chosen cutoff (month | 30d | 90d | all | YYYY-MM-DD) and copy it to the computer clipboard.",
+    inputSchema: { cutoff: z.string().default("month") },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  async ({ cutoff }) => {
+    const text = await buildExporterScript(cutoff);
+    const copied = await copyToClipboard(text);
+    return {
+      content: [{ type: "text", text: copied ? "Script copied to clipboard." : "Script ready (clipboard copy failed)." }],
+      structuredContent: { text, copied, length: text.length },
     };
   }
 );

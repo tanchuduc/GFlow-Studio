@@ -5,16 +5,27 @@
 // 4) In GFlow Studio > Usage, paste/choose the CSV and import it under an account label.
 // Read-only: it only reads the table and clicks the page-forward button.
 (async () => {
+  console.log("%cGFlow exporter v4 started (handles 1.000 separators, retries, completeness check)", "color:#16a34a;font-weight:bold");
+  // How far back to read. Default: from the 1st of the current month (much faster than the whole log).
+  // Set to null to read EVERYTHING, or e.g. new Date(2026, 11, 22) for "from 22 Dec 2026".
+  const CUTOFF = new Date(new Date().getFullYear(), new Date().getMonth(), 1); // @cutoff
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const TIME = /(\d{1,2}):(\d{2}):(\d{2})\s+(\d{1,2})\s+thg\s+(\d{1,2}),\s*(\d{4})/i;
-  const rangeEl = () =>
+  const RANGE_RE = /[\d.,]+\s*[–-]\s*[\d.,]+\D+[\d.,]+\s*$/;
+  let cachedEl = null;
+  const rangeEl = () => {
+    if (cachedEl && cachedEl.isConnected && RANGE_RE.test((cachedEl.textContent || "").trim())) return cachedEl;
+    return (cachedEl = rangeElScan());
+  };
+  const rangeElScan = () =>
     [...document.querySelectorAll("*")].find(
-      (e) => e.children.length === 0 && /\d+\s*[–-]\s*\d+\D+\d+\s*$/.test((e.textContent || "").trim())
+      (e) => e.children.length === 0 && /[\d.,]+\s*[–-]\s*[\d.,]+\D+[\d.,]+\s*$/.test((e.textContent || "").trim())
     );
   const readRange = () => {
     const el = rangeEl();
-    const m = el && el.textContent.trim().match(/(\d+)\s*[–-]\s*(\d+)\D+(\d+)\s*$/);
-    return m ? { el, from: +m[1], to: +m[2], total: +m[3], text: el.textContent.trim() } : null;
+    const m = el && el.textContent.trim().match(/([\d.,]+)\s*[–-]\s*([\d.,]+)\D+([\d.,]+)\s*$/);
+    const num = (x) => +String(x).replace(/[.,\s]/g, "");
+    return m ? { el, from: num(m[1]), to: num(m[2]), total: num(m[3]), text: el.textContent.trim() } : null;
   };
   const toIso = (txt) => {
     const m = txt.match(TIME);
@@ -45,8 +56,8 @@
     return null;
   };
   const waitChange = async (prev) => {
-    for (let i = 0; i < 60; i++) {
-      await sleep(250);
+    for (let i = 0; i < 400; i++) {
+      await sleep(100);
       const r = readRange();
       if (r && r.text !== prev) return true;
     }
@@ -63,26 +74,37 @@
   }
   const seen = new Set();
   const all = [];
+  let reachedCutoff = false;
   for (let guard = 0; guard < 2000; guard++) {
     r = readRange();
     if (!seen.has(r.text)) {
       seen.add(r.text);
-      all.push(...scrape());
+      const rows = scrape();
+      all.push(...rows);
+      if (CUTOFF && rows.some((x) => new Date(x.iso) < CUTOFF)) reachedCutoff = true;
       console.log(`${r.text} (${all.length} rows)`);
     }
+    if (reachedCutoff) { console.log(`Reached your cutoff date ${CUTOFF.toLocaleDateString()}: finished on purpose, older rows are not needed.`); break; }
     if (r.to >= r.total) break;
-    p = pager();
-    p[2].click();
-    if (!(await waitChange(r.text))) {
-      console.warn("Page did not change; stopping.");
+    let moved = false;
+    for (let attempt = 1; attempt <= 4 && !moved; attempt++) {
+      p = pager();
+      if (p) p[2].click();
+      moved = await waitChange(r.text);
+      if (!moved) console.warn(`Page did not change (attempt ${attempt}/4), retrying...`);
+    }
+    if (!moved) {
+      console.error("Stopped: the page never advanced. Keep this tab in the foreground and run again.");
       break;
     }
   }
-  const csv = "iso_timestamp,type,amount\n" + all.map((x) => `${x.iso},"${x.type.replace(/"/g, "")}",${x.n}`).join("\n");
+  const complete = reachedCutoff || all.length >= r.total;
+  if (!complete) console.error(`INCOMPLETE: collected ${all.length} of ${r.total} rows. Do not trust totals; run again.`);
+  const csv = `# total=${reachedCutoff ? all.length : r.total}\niso_timestamp,type,amount\n` + all.map((x) => `${x.iso},"${x.type.replace(/"/g, "")}",${x.n}`).join("\n");
   try { await navigator.clipboard.writeText(csv); } catch {}
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
-  a.download = "gflow-activity.csv";
+  a.download = complete ? "gflow-activity.csv" : "gflow-activity-INCOMPLETE.csv";
   a.click();
-  console.log(`Done: ${all.length} rows of ${r.total}.`);
+  console[complete ? "log" : "error"](`${complete ? "Done" : "PARTIAL"}: ${all.length} rows${reachedCutoff ? " (from " + CUTOFF.toLocaleDateString() + ")" : " of " + r.total}.`);
 })();

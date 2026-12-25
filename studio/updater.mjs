@@ -99,14 +99,26 @@ async function fetchJson(url, userAgent) {
   return res.json();
 }
 
-export async function checkForUpdates({ dataDir, force = false } = {}) {
+export async function checkForUpdates({
+  dataDir,
+  force = false,
+  channel = "stable",
+  intervalHours = 6,
+} = {}) {
+  const ch = channel === "beta" ? "beta" : "stable";
+  const rawHours = Number(intervalHours);
+  const clampedHours = Number.isFinite(rawHours) ? Math.min(168, Math.max(1, rawHours)) : 6;
+  const cacheTtlMs = clampedHours * 60 * 60 * 1000;
+
   const meta = await readPluginMeta();
   const repo = parseGithubRepo(meta.githubUrl);
   if (!repo) {
     return {
       status: "unconfigured",
+      channel: ch,
       currentVersion: meta.version,
       githubUrl: meta.githubUrl,
+      checkedAt: Date.now(),
     };
   }
 
@@ -116,8 +128,9 @@ export async function checkForUpdates({ dataDir, force = false } = {}) {
       const cached = JSON.parse(await fs.readFile(cachePath, "utf8"));
       if (
         cached &&
+        cached.channel === ch &&
         typeof cached.checkedAt === "number" &&
-        Date.now() - cached.checkedAt < CHECK_CACHE_TTL_MS &&
+        Date.now() - cached.checkedAt < cacheTtlMs &&
         cached.currentVersion === meta.version
       ) {
         return { ...cached, cached: true };
@@ -125,14 +138,40 @@ export async function checkForUpdates({ dataDir, force = false } = {}) {
     } catch {}
   }
 
-  const apiUrl = `https://api.github.com/repos/${repo.owner}/${repo.repo}/releases/latest`;
+  const apiUrl =
+    ch === "beta"
+      ? `https://api.github.com/repos/${repo.owner}/${repo.repo}/releases?per_page=10`
+      : `https://api.github.com/repos/${repo.owner}/${repo.repo}/releases/latest`;
   try {
-    const release = await fetchJson(apiUrl, `gflow-studio/${meta.version}`);
+    let release;
+    if (ch === "beta") {
+      const releases = await fetchJson(apiUrl, `gflow-studio/${meta.version}`);
+      const nonDrafts = Array.isArray(releases) ? releases.filter((r) => r && !r.draft) : [];
+      nonDrafts.sort((a, b) => {
+        const ta = Date.parse(a.published_at || a.created_at || "") || 0;
+        const tb = Date.parse(b.published_at || b.created_at || "") || 0;
+        return tb - ta;
+      });
+      release = nonDrafts[0] || null;
+      if (!release) {
+        return {
+          status: "no-release",
+          channel: ch,
+          currentVersion: meta.version,
+          githubUrl: meta.githubUrl,
+          checkedAt: Date.now(),
+        };
+      }
+    } else {
+      release = await fetchJson(apiUrl, `gflow-studio/${meta.version}`);
+    }
+
     const latestVersion = String(release.tag_name || "").replace(/^v/i, "");
     const cmp = compareVersions(latestVersion, meta.version);
     if (cmp === null) {
       return {
         status: "error",
+        channel: ch,
         currentVersion: meta.version,
         error: `Invalid release tag: ${release.tag_name}`,
         checkedAt: Date.now(),
@@ -146,6 +185,7 @@ export async function checkForUpdates({ dataDir, force = false } = {}) {
 
     const result = {
       status: cmp > 0 ? "available" : "current",
+      channel: ch,
       currentVersion: meta.version,
       latestVersion,
       releaseUrl: release.html_url || `${meta.githubUrl}/releases/tag/${encodeURIComponent(release.tag_name)}`,
@@ -169,6 +209,7 @@ export async function checkForUpdates({ dataDir, force = false } = {}) {
     if (err.status === 404) {
       return {
         status: "no-release",
+        channel: ch,
         currentVersion: meta.version,
         githubUrl: meta.githubUrl,
         checkedAt: Date.now(),
@@ -176,6 +217,7 @@ export async function checkForUpdates({ dataDir, force = false } = {}) {
     }
     return {
       status: "error",
+      channel: ch,
       currentVersion: meta.version,
       githubUrl: meta.githubUrl,
       error: err?.message || "Failed to check updates",
@@ -213,8 +255,8 @@ async function copyDirOverwrite(src, dest, skipNames = new Set()) {
   }
 }
 
-export async function applyUpdate({ dataDir, expectedVersion } = {}) {
-  const check = await checkForUpdates({ dataDir, force: true });
+export async function applyUpdate({ dataDir, expectedVersion, channel = "stable" } = {}) {
+  const check = await checkForUpdates({ dataDir, force: true, channel });
   if (check.status !== "available") {
     return {
       ok: false,
